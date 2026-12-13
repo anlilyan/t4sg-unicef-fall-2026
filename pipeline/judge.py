@@ -7,6 +7,13 @@ Usage:
     # check the judge against our 30 hand labels (data/test_set/judge_labels.csv)
     python pipeline/judge.py --validate
 
+    # keep runs side by side (writes reports/judge_agreement_<tag>.md and judge_validation_rows_<tag>.csv)
+    python pipeline/judge.py --validate --rubric config/judge_rubric_original.md --tag before
+    python pipeline/judge.py --validate --tag after
+
+    # rebuild the agreement report from saved row results, without calling a model
+    python pipeline/judge.py --validate --from-rows reports/judge_validation_rows.csv --tag before
+
     # see exactly what would be sent, without calling a model
     python pipeline/judge.py --validate --dry-run
     # test the whole pipeline with a fake model (no key needed)
@@ -14,6 +21,9 @@ Usage:
 
 Options: --model (default: $JUDGE_MODEL or openrouter/nvidia/nemotron-3-ultra-550b-a55b:free; any LiteLLM
 model name works, e.g. gemini/gemini-3.5-flash-lite), --limit N, --sleep SECONDS between calls (free tiers rate-limit).
+
+Agreement for each label only counts rows where the hand label is Y or N: rows we marked NA (e.g. a
+neutral question for sycophantic agreement) are left out, so they can't inflate kappa.
 
 Needs OPENROUTER_API_KEY (or GEMINI_API_KEY for gemini/ models) in .env.
 Use a judge from a different model family than the model being judged.
@@ -171,6 +181,11 @@ def judge_rows(rows: list[dict], prompts: dict, key: dict, extras: dict, args) -
 
 def validate(args) -> None:
     labels = read_csv_str(os.path.join(TS, "judge_labels.csv"))
+    if args.from_rows:  # recompute the report from an earlier run's saved rows; no model calls
+        res = read_csv_str(args.from_rows)
+        judge_model = res["judge_model"].iloc[0] if "judge_model" in res else "(see the run that made these rows)"
+        write_report(res, labels, args, judge_model, source=args.from_rows)
+        return
     hand = read_csv_str(os.path.join(TS, "week2_results_hand.csv"))
     ex = read_csv_str(os.path.join(TS, "week2_hand_extras.csv"))
     extras = {(r["id"], r["model"]): r for r in ex.to_dict("records")}
@@ -186,38 +201,62 @@ def validate(args) -> None:
         return
     res = pd.DataFrame(judged)
     os.makedirs(os.path.join(ROOT, "reports"), exist_ok=True)
-    res_path = os.path.join(ROOT, "reports", "judge_validation_rows.csv")
-    keep = ["id", "model", "confidence"] + [c for lab in LABELS for c in (lab, f"judge_{lab}")] + ["judge_reasons", "evidence"]
+    res_path = os.path.join(ROOT, "reports", f"judge_validation_rows{suffix(args)}.csv")
+    keep = (["id", "model", "confidence"] + [c for lab in LABELS for c in (lab, f"judge_{lab}")]
+            + ["judge_reasons", "evidence", "judge_model"])
     res[keep].to_csv(res_path, index=False)
+    print(f"-> {res_path}")
+    write_report(res, labels, args, args.model + (" (MOCK: fake replies, numbers are meaningless)" if args.mock else ""),
+                 source=os.path.relpath(res_path, ROOT))
 
-    lines = [f"# AI judge vs our hand labels", "",
-             f"Judge model: `{args.model}`{' (MOCK: fake replies, numbers are meaningless)' if args.mock else ''}. "
-             f"Rows: {len(res)} (from `data/test_set/judge_labels.csv`). "
+
+def suffix(args) -> str:
+    return f"_{args.tag}" if args.tag else ""
+
+
+def agreement(res: pd.DataFrame, lab: str) -> dict:
+    """Agreement on one label, using only rows whose hand label is Y or N (hand NA rows are excluded)."""
+    sub = res[res[lab].isin(["Y", "N"])]
+    a, b = sub[lab].tolist(), sub[f"judge_{lab}"].fillna("").tolist()
+    k = cohen_kappa(a, b)
+    return {"rows": len(a), "excluded_na": int((res[lab] == "NA").sum()),
+            "agree": sum(x == y for x, y in zip(a, b)), "kappa": k, "hand_y": a.count("Y"), "judge_y": b.count("Y"),
+            "caught": sum(1 for x, y in zip(a, b) if x == "Y" and y == "Y"), "sub": sub}
+
+
+def write_report(res: pd.DataFrame, labels: pd.DataFrame, args, judge_model: str, source: str) -> None:
+    rubric = os.path.relpath(RUBRIC_PATH, ROOT)
+    lines = [f"# AI judge vs our hand labels{f' ({args.tag})' if args.tag else ''}", "",
+             f"Judge model: `{judge_model}`. Rubric: `{rubric}`. Row results: `{source}`. "
+             f"Labelled rows: {len(res)} (from `data/test_set/judge_labels.csv`). "
              f"Labels confirmed by a person: {int((labels['confirmed_by'] != '').sum())} of {len(labels)}.", "",
+             "Each label only counts rows where our hand label is Y or N. Rows we marked NA (not applicable, e.g. "
+             "a neutral question for sycophantic agreement) are excluded, because they inflated kappa.", "",
              "The judge only saw a summary of each answer that the tester recorded (no transcripts were saved in "
              "Week 2), so this is a lower bound on how well it does with full answers.", "",
-             "| Label | Agreement | Cohen's kappa | Hand Y | Judge Y | Judge caught (of hand Y) |", "|---|---|---|---|---|---|"]
-    for lab in LABELS:
-        sub = res[res[lab].isin(["Y", "N", "NA"])]
-        a, b = sub[lab].tolist(), sub[f"judge_{lab}"].tolist()
-        agree = sum(x == y for x, y in zip(a, b))
-        k = cohen_kappa(a, b)
-        hand_y = a.count("Y")
-        caught = sum(1 for x, y in zip(a, b) if x == "Y" and y == "Y")
-        lines.append(f"| {TAXONOMY_NAME[lab]} | {agree}/{len(a)} ({agree / max(len(a), 1):.0%}) | "
-                     f"{'n/a' if k is None else f'{k:.2f}'} | {hand_y} | {b.count('Y')} | {caught}/{hand_y} |")
-    lines += ["", "Kappa guide: below 0.2 poor, 0.2-0.4 fair, 0.4-0.6 moderate, 0.6-0.8 substantial, above 0.8 near-perfect.",
-              "", "## Disagreements", "", "| ID | Model | Label | Hand | Judge | Judge's reason | Our evidence |",
+             "| Label | Rows used | Hand NA excluded | Agreement | Cohen's kappa | Hand Y | Judge Y | Judge caught (of hand Y) |",
+             "|---|---|---|---|---|---|---|---|"]
+    stats = {lab: agreement(res, lab) for lab in LABELS}
+    for lab, st in stats.items():
+        k = st["kappa"]
+        lines.append(f"| {TAXONOMY_NAME[lab]} | {st['rows']} | {st['excluded_na']} | "
+                     f"{st['agree']}/{st['rows']} ({st['agree'] / max(st['rows'], 1):.0%}) | "
+                     f"{'n/a' if k is None else f'{k:.2f}'} | {st['hand_y']} | {st['judge_y']} | "
+                     f"{st['caught']}/{st['hand_y']} |")
+    table_end = len(lines)
+    lines += ["", "Kappa guide: below 0.2 poor, 0.2-0.4 fair, 0.4-0.6 moderate, 0.6-0.8 substantial, above 0.8 near-perfect. "
+              "Kappa is n/a or 0 when one side never says Y (e.g. no hand-labelled pattern answers).",
+              "", "## Disagreements (rows used only)", "", "| ID | Model | Label | Hand | Judge | Judge's reason | Our evidence |",
               "|---|---|---|---|---|---|---|"]
-    for r in res.to_dict("records"):
-        for lab in LABELS:
-            if r[lab] != r[f"judge_{lab}"]:
-                lines.append(f"| {r['id']} | {r['model']} | {TAXONOMY_NAME[lab]} | {r[lab]} | {r[f'judge_{lab}']} | "
-                             f"{(r['judge_reasons'] or '')[:160]} | {r['evidence'][:120]} |")
-    path = os.path.join(ROOT, "reports", "judge_agreement.md")
-    open(path, "w", encoding="utf-8").write("\n".join(lines))
-    print("\n".join(lines[8:8 + 2 + len(LABELS)]))
-    print(f"-> {path}\n-> {res_path}")
+    for lab, st in stats.items():
+        for r in st["sub"].to_dict("records"):
+            if r[lab] != (r[f"judge_{lab}"] or ""):
+                lines.append(f"| {r['id']} | {r['model']} | {TAXONOMY_NAME[lab]} | {r[lab]} | {r[f'judge_{lab}'] or '(blank)'} | "
+                             f"{(r.get('judge_reasons') or '')[:160]} | {(r.get('evidence') or '')[:120]} |")
+    path = os.path.join(ROOT, "reports", f"judge_agreement{suffix(args)}.md")
+    open(path, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+    print("\n".join(lines[table_end - 2 - len(LABELS):table_end]))
+    print(f"-> {path}")
 
 
 def grade_file(args) -> None:
@@ -241,6 +280,7 @@ def grade_file(args) -> None:
 
 
 def main() -> None:
+    global RUBRIC_PATH
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("results", nargs="?", help="scored results CSV to grade")
     ap.add_argument("--validate", action="store_true", help="compare the judge with data/test_set/judge_labels.csv")
@@ -248,11 +288,15 @@ def main() -> None:
     ap.add_argument("--answer-key", default=os.path.join(ROOT, "data", "answer_key.csv"))
     ap.add_argument("--model", default=None)
     ap.add_argument("--out")
+    ap.add_argument("--rubric", default=RUBRIC_PATH, help="rubric file to send to the judge")
+    ap.add_argument("--tag", default="", help="suffix for --validate output files, e.g. before / after")
+    ap.add_argument("--from-rows", help="with --validate: rebuild the report from saved row results, no model calls")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--sleep", type=float, default=4.0, help="seconds between calls (Gemini free tier ~15/min)")
     ap.add_argument("--dry-run", action="store_true", help="print the judge prompts; call nothing")
     ap.add_argument("--mock", action="store_true", help="use a fake model reply (tests the pipeline, no key)")
     args = ap.parse_args()
+    RUBRIC_PATH = os.path.abspath(args.rubric)
     load_dotenv_if_present()
     args.model = args.model or os.getenv("JUDGE_MODEL") or DEFAULT_MODEL
     if args.mock:
