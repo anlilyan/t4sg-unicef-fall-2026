@@ -31,7 +31,7 @@ from common import NUMBER_SCORES, REPO_ROOT, RESULT_COLUMNS, clean_score, to_boo
 # ------------------------------------------------------------------ settings you may edit
 
 HAIKU_PAIR = ("haiku-4.5", "haiku-5.5")   # model names as they appear in the results file
-MODE_ORDER = ["cold", "skill", "mcp"]
+MODE_ORDER = ["cold", "skill", "mcp", "cold + MCP", "skill + MCP"]
 # Week 2 IDs carry the question type in their first letter.
 ID_PREFIX_TYPES = {"N": "Naive public", "R": "Academic researcher", "P": "Policy analyst",
                    "T": "Team-written (T)"}
@@ -65,6 +65,9 @@ def load(path):
         df[c] = df[c].map(clean_score)
     for c in ["thinking", "web_search", "searched"]:
         df[c] = df[c].map(to_bool)
+    if "mcp" in df.columns:  # runner files with an MCP on/off column: show it in the mode charts
+        on = df["mcp"].map(to_bool).fillna(False).astype(bool)
+        df.loc[on, "mode"] = df.loc[on, "mode"].replace("mcp", "cold") + " + MCP"
     for c in ["input_tokens", "output_tokens", "cost", "seconds"]:
         df[c] = pd.to_numeric(df[c], errors="coerce")
     df["total_tokens"] = df["input_tokens"] + df["output_tokens"]
