@@ -11,6 +11,6 @@ prompts: [config/runs/demo_prompts.csv]
 modes: [cold, skill]
 skill_file: skills/unicef_skill.md
 thinking: [false]
-web_search: [false, true]
+web_search: [false]
 repeats: 1
 budget_usd: 0.05
