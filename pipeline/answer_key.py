@@ -1,8 +1,9 @@
-"""Build the UNICEF benchmark answer key from prompts/*.csv.
+"""Build the UNICEF benchmark answer key from valid CSVs in prompts/.
 
-Each input row supplies `indicator_code` (UNICEF) and
-`datacommons_variable_id` (UN System Data Commons). No code discovery or
-hard-coded indicator mapping is performed here.
+Each input row supplies `indicator_code` (UNICEF). Data Commons IDs are
+optional; missing IDs can reuse a unique mapping for the same indicator and
+subgroup from the available prompt sets. Otherwise they
+remain unresolved and appear in the missing-data report.
 
 Install: python -m pip install requests
 Run:     python pipeline/answer_key.py
@@ -25,30 +26,78 @@ OUTFILE = ROOT / "data" / "answer_key.csv"
 COVERAGE_FILE = ROOT / "data" / "missing_data_report.csv"
 UNICEF_BASE = "https://sdmx.data.unicef.org/ws/public/sdmxapi/rest/data/UNICEF,GLOBAL_DATAFLOW,1.0"
 DC_URL = "https://unsd-datacommons.gcp.un-icc.cloud/core/api/v2/observation"
-COLUMNS = ["id", "unicef_value", "datacommons_value", "year", "range_low", "range_high", "unit", "source", "data_exists", "lag_flag"]
+COLUMNS = ["id", "unicef_value", "datacommons_value", "year", "range_low", "range_high", "unit", "source", "data_exists", "lag_flag", "unicef_year", "datacommons_year", "unicef_latest_year", "datacommons_latest_year", "datacommons_year_lag", "missing_data_explanation"]
 FEMALE_PROMPT_IDS = {"N3", "R3", "P3"}
 COVERAGE_COLUMNS = ["id", "country_code", "requested_year", "unicef_status", "unicef_reason", "datacommons_status", "datacommons_reason"]
 
 
-def load_prompts():
-    prompts = []
-    for path in [PROMPTS_DIR / "prompts.csv"]:
+def load_prompts(paths=None):
+    """Discover benchmark CSVs; deduplicate identical IDs and reject conflicting IDs."""
+    required = {"id", "prompt", "country_code", "indicator_code", "year"}
+    explicit_paths = paths is not None
+    if paths is None:
+        preferred = [PROMPTS_DIR / "prompts.csv", PROMPTS_DIR / "new_prompts.csv"]
+        paths = [p for p in preferred if p.is_file()]
+        paths += [p for p in sorted(PROMPTS_DIR.rglob("*.csv")) if p not in paths]
+    rows = {}
+    origins = {}
+    for path in map(Path, paths):
         with path.open(encoding="utf-8-sig", newline="") as file:
             reader = csv.DictReader(file)
-            required = {"id", "prompt", "country_code", "indicator_code", "year", "datacommons_variable_id"}
             missing = required - set(reader.fieldnames or [])
             if missing:
-                raise ValueError(f"{path.name}: missing columns: {sorted(missing)}")
-            for row in reader:
-                if row.get("id", "").strip():
-                    prompts.append({key: (value or "").strip() for key, value in row.items() if key})
-    if not prompts:
-        raise ValueError("No prompts found in prompts/*.csv")
-    ids = [p["id"] for p in prompts]
-    duplicates = sorted({x for x in ids if ids.count(x) > 1})
-    if duplicates:
-        raise ValueError(f"Duplicate prompt IDs: {duplicates}. Remove backup CSVs from prompts/.")
-    return prompts
+                print(f"SKIP {path}: missing prompt columns {sorted(missing)}")
+                continue
+            for raw in reader:
+                row = {key: (value or "").strip() for key, value in raw.items() if key}
+                if not row.get("id") or not row.get("prompt"):
+                    if any(row.values()):
+                        print(f"SKIP {path}:{reader.line_num}: missing id or question text")
+                    continue
+                row.setdefault("datacommons_variable_id", "")
+                pid = row["id"]
+                if pid in rows:
+                    previous = rows[pid]
+                    # Test subsets often omit the DCID; keep the more complete mapping.
+                    fields = ("prompt", "country_code", "indicator_code", "year")
+                    if any((previous[k].casefold() if k != "year" else (previous[k].lower() or "latest"))
+                           != (row[k].casefold() if k != "year" else (row[k].lower() or "latest"))
+                           for k in fields):
+                        raise ValueError(f"Conflicting prompt ID {pid}: {origins[pid]} and {path}")
+                    old, new = previous["datacommons_variable_id"], row["datacommons_variable_id"]
+                    if old and new and old != new:
+                        raise ValueError(f"Conflicting Data Commons mappings for {pid}: {origins[pid]} and {path}")
+                    if not old and new:
+                        previous["datacommons_variable_id"] = new
+                    continue
+                rows[pid] = row
+                origins[pid] = path
+    if not rows:
+        raise ValueError("No viable prompts found in selected CSV files")
+
+    # Reuse only unique compatible mappings from selected files.
+    mappings = {}
+    inherent_female = {"PT_F_0-14_FGM", "PT_F_20-24_MRD_U18"}
+    mapping_rows = list(rows.values())
+    if explicit_paths:
+        for reference in (PROMPTS_DIR / "prompts.csv", PROMPTS_DIR / "new_prompts.csv"):
+            if reference.is_file():
+                with reference.open(encoding="utf-8-sig", newline="") as file:
+                    mapping_rows.extend({k: (v or "").strip() for k, v in r.items() if k}
+                                        for r in csv.DictReader(file))
+    for row in mapping_rows:
+        code, dcid = row.get("indicator_code", ""), row.get("datacommons_variable_id", "")
+        group = requested_subgroup(row)
+        if not code or not dcid or "|" in dcid:
+            continue
+        if group == "total" and code not in inherent_female and re.search(r"SEX--(?:F|M)(?:__|$)", dcid.upper()):
+            continue
+        mappings.setdefault((code, group), set()).add(dcid)
+    for row in rows.values():
+        candidates = mappings.get((row["indicator_code"], requested_subgroup(row)), set())
+        if not row["datacommons_variable_id"] and len(candidates) == 1:
+            row["datacommons_variable_id"] = next(iter(candidates))
+    return list(rows.values())
 
 
 def num(raw):
@@ -114,7 +163,17 @@ def _residence_matches(item: dict, group: str) -> bool:
     return any(item.get(k, "").upper() in expected for k in keys)
 
 
+def geography_issue(prompt):
+    # A Tanzania country code cannot represent the requested Zanzibar-only population.
+    if prompt.get("country_code", "").upper() == "TZA" and "zanzibar" in (
+            prompt.get("country", "") + " " + prompt.get("prompt", "")).lower():
+        return "Zanzibar-only geography requires a verified subnational series; Tanzania national data is not a substitute"
+    return ""
+
+
 def get_unicef(session: requests.Session, prompt: dict) -> dict:
+    if issue := geography_issue(prompt):
+        return {"status": "unresolved_geography", "note": issue}
     country = prompt.get("country_code", "")
     indicator = prompt.get("indicator_code", "")
     if not country or not indicator:
@@ -173,9 +232,13 @@ def get_unicef(session: requests.Session, prompt: dict) -> dict:
     years = sorted({r["year"] for r in records})
     if not records:
         if group in {"urban", "rural"} and raw_years:
-            return {"status": "subgroup_unavailable", "note": f"No explicit {group} breakdown in returned series; available dimensions: {sorted(dimensions_seen) or 'none'}", "years": sorted(raw_years)}
-        return {"status": "no_observations", "note": f"No matching numerical observations for requested subgroup ({group})", "years": sorted(raw_years)}
+            return {"status": "subgroup_unavailable", "note": f"No explicit {group} breakdown in returned series; available dimensions: {sorted(dimensions_seen) or 'none'}", "years": []}
+        return {"status": "no_observations", "note": f"No matching numerical observations for requested subgroup ({group})", "years": []}
 
+    if group == "sex_gap":
+        years = sorted({r["year"] for r in records if r["sex"] in {"F", "FEMALE"}}
+                       & {r["year"] for r in records if r["sex"] in {"M", "MALE"}})
+        records = [r for r in records if r["year"] in years]
     requested = target_year(prompt)
     matching = [r for r in records if requested is None or r["year"] == requested]
     if not matching:
@@ -250,25 +313,28 @@ def _dc_query(session: requests.Session, stat_var: str, entity: str,
     if not records:
         return {"status": "no_observations", "stat_var": stat_var,
                 "note": "No numerical observations returned"}
+    years = sorted({r["year"] for r in records})
     candidates = [r for r in records if year is None or r["year"] == year]
     if not candidates:
         return {"status": "missing_year", "stat_var": stat_var,
-                "note": f"Requested {year}; available: {format_years([r['year'] for r in records])}"}
+                "note": f"Requested {year}; available: {format_years(years)}", "years": years}
     latest = max(r["year"] for r in candidates)
     candidates = [r for r in candidates if r["year"] == latest]
     distinct = {(r["value"], r["unit"]) for r in candidates}
     if len(distinct) > 1:
         return {"status": "ambiguous_facets", "stat_var": stat_var,
-                "note": f"{len(candidates)} observations across facets for {latest}; review provenance"}
+                "note": f"{len(candidates)} observations across facets for {latest}; review provenance", "years": years}
     # Multiple facets with identical value/unit can be used for the comparison.
     selected = sorted(candidates, key=lambda r: r["facet"])[0]
-    return {"status": "ok", "stat_var": stat_var, **selected, "note": ""}
+    return {"status": "ok", "stat_var": stat_var, **selected, "note": "", "years": years}
 
 
 
 
 def get_datacommons(session, prompt):
     """Retrieve exactly the DCID provided by the prompt CSV."""
+    if issue := geography_issue(prompt):
+        return {"status": "unresolved_geography", "note": issue}
     stat_var = prompt.get("datacommons_variable_id", "")
     country = prompt.get("country_code", "")
     if not stat_var or not country:
@@ -288,12 +354,17 @@ def get_datacommons(session, prompt):
             return {"status": "unmapped", "note": "Sex gap needs 'female DCID | male DCID'"}
         female = _dc_query(session, ids[0], entity, year)
         male = _dc_query(session, ids[1], entity, year)
+        years = sorted(set(female.get("years", [])) & set(male.get("years", [])))
+        if year is None and years and (female.get("year") != max(years) or male.get("year") != max(years)):
+            female = _dc_query(session, ids[0], entity, max(years))
+            male = _dc_query(session, ids[1], entity, max(years))
         if female.get("status") != "ok" or male.get("status") != "ok":
-            return {"status": "no_observations", "note": f"Female: {female['status']}; male: {male['status']}"}
+            status = "missing_year" if year is not None and years and year not in years else "unresolved_series"
+            return {"status": status, "note": f"Female: {female['status']}; male: {male['status']}", "years": years}
         if female["year"] != male["year"] or female["unit"] != male["unit"] or not dc_percent(female["unit"]):
             return {"status": "ambiguous_series", "note": "Sex-gap series have incompatible years or units"}
         return {"status": "ok", "value": female["value"] - male["value"],
-                "year": female["year"], "unit": "percentage points", "source": female.get("source", "")}
+                "year": female["year"], "unit": "percentage points", "source": female.get("source", ""), "years": years}
 
     if "|" in stat_var:
         return {"status": "invalid_mapping", "note": "Multiple DCIDs only supported for the sex-gap prompt"}
@@ -303,7 +374,8 @@ def get_datacommons(session, prompt):
         suffixes = ("URBAN", "--U") if group == "urban" else ("RURAL", "--R")
         if not any(s in stat_var.upper() for s in suffixes):
             return {"status": "invalid_mapping", "note": f"{group} prompt requires an explicit {group} DCID"}
-    if group == "total" and re.search(r"SEX--(?:F|M)(?:__|$)", stat_var.upper()):
+    if (group == "total" and prompt.get("indicator_code") not in {"PT_F_0-14_FGM", "PT_F_20-24_MRD_U18"}
+            and re.search(r"SEX--(?:F|M)(?:__|$)", stat_var.upper())):
         return {"status": "invalid_mapping", "note": "Total-population prompt has sex-specific DCID"}
     return _dc_query(session, stat_var, entity, year)
 
@@ -329,6 +401,11 @@ def units_compatible(u_unit, d_unit):
     return False
 
 
+def scorer_unit(unit):
+    """Write percentage units as "%" so the scorer applies percentage-point tolerances."""
+    return "%" if (unit or "").strip().upper() in {"PCNT", "PERCENT", "%"} else unit
+
+
 def output_row(prompt, u, d):
     u_ok, d_ok = u.get("status") == "ok", d.get("status") == "ok"
     # A single year field follows the UNICEF record when available.
@@ -345,20 +422,30 @@ def output_row(prompt, u, d):
     # Otherwise leave lag_flag blank: one/both values missing or incomparable.
 
     if u_ok or d_ok:
-        data_exists = "true"
+        data_exists = "Y"
     elif u.get("status") in {"missing_year", "no_observations", "subgroup_unavailable"} and d.get("status") in {"missing_year", "no_observations"}:
-        data_exists = "false"  # UNICEF confirmed no requested observation
+        data_exists = "N"  # UNICEF confirmed no requested observation
     else:
         data_exists = ""  # Mapping/API error: absence not established
 
+    u_latest = max(u.get("years") or [], default=None)
+    d_latest = max(d.get("years") or [], default=None)
+    year_lag = "" if u_latest is None or d_latest is None else str(d_latest < u_latest).lower()
+    issue = missing_record(prompt, u, d)
     return {
+        "missing_data_explanation": explain_missing(issue),
+        "unicef_year": u.get("year") if u_ok else "",
+        "datacommons_year": d.get("year") if d_ok else "",
+        "unicef_latest_year": u_latest if u_latest is not None else "",
+        "datacommons_latest_year": d_latest if d_latest is not None else "",
+        "datacommons_year_lag": year_lag,
         "id": prompt["id"],
         "unicef_value": u.get("value") if u_ok else "",
         "datacommons_value": d.get("value") if d_ok else "",
         "year": year,
         "range_low": u.get("low") if u_ok and u.get("low") is not None else "",
         "range_high": u.get("high") if u_ok and u.get("high") is not None else "",
-        "unit": u.get("unit", "") if u_ok else d.get("unit", "") if d_ok else "",
+        "unit": scorer_unit(u.get("unit", "") if u_ok else d.get("unit", "") if d_ok else ""),
         "source": u.get("source", "") if u_ok else d.get("source", "") if d_ok else "",
         "data_exists": data_exists,
         "lag_flag": lag_flag,
@@ -380,7 +467,7 @@ def missing_record(prompt: dict, unicef: dict, dc: dict) -> dict | None:
             return ""
         detail = result.get("note") or status
         years = result.get("years") or []
-        if status == "missing_year" and years:
+        if status == "missing_year" and years and "available:" not in detail:
             detail += f"; available: {format_years(years)}"
         return detail
 
@@ -395,6 +482,30 @@ def missing_record(prompt: dict, unicef: dict, dc: dict) -> dict | None:
     }
 
 
+def explain_missing(issue: dict | None) -> str:
+    """Human-readable current source diagnostics, plus optional prior review context."""
+    if not issue:
+        return ""
+    parts = []
+    for label, prefix in (("UNICEF", "unicef"), ("Data Commons", "datacommons")):
+        status = issue.get(prefix + "_status", "unknown")
+        if status != "ok":
+            reason = issue.get(prefix + "_reason") or status
+            # Avoid repeating availability text in legacy saved reports.
+            reason = re.sub(r"(; available: .+?)\1$", r"\1", reason)
+            parts.append(f"{label} [{status}]: {reason}")
+    review_path = ROOT / "notes" / "missing_data_review.csv"
+    if review_path.is_file():
+        with review_path.open(encoding="utf-8-sig", newline="") as file:
+            for row in csv.DictReader(file):
+                if row.get("id") == issue.get("id") and row.get("disposition") == "explained":
+                    note = (row.get("review_note") or "").strip()
+                    if note:
+                        parts.append("Prior review context (may change on refresh): " + note)
+                    break
+    return " | ".join(parts)
+
+
 def write_coverage(records: list[dict]) -> None:
     """Write only prompts with missing/unresolved data, never successful pairs."""
     COVERAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -407,6 +518,7 @@ def write_coverage(records: list[dict]) -> None:
 def main():
     parser = argparse.ArgumentParser(description="Generate answer key and report prompts missing either API observation")
     parser.add_argument("--check", action="store_true", help="Check that prompt identifiers exist")
+    parser.add_argument("--prompts", nargs="+", type=Path, help="Override automatic discovery of prompt CSVs")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--id", action="append", dest="ids")
     parser.add_argument("--show-years", action="store_true")
@@ -414,7 +526,7 @@ def main():
     parser.add_argument("--covered-only", action="store_true", help="Only output rows with confirmed Data Commons observations")
     args = parser.parse_args()
 
-    prompts = load_prompts()
+    prompts = load_prompts(args.prompts)
     print(f"Loaded {len(prompts)} question(s).")
     if args.check:
         for p in prompts:

@@ -1,1 +1,1 @@
-id,unicef_value,datacommons_value,year,range_low,range_high,unit,source,data_exists,lag_flag
+id,unicef_value,datacommons_value,year,range_low,range_high,unit,source,data_exists,lag_flag,unicef_year,datacommons_year,unicef_latest_year,datacommons_latest_year,datacommons_year_lag,missing_data_explanation
