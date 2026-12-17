@@ -1,0 +1,61 @@
+# UNICEF paid-model run: every prompt, cold and skill, each WITHOUT and WITH the Data Commons MCP tools.
+# Instructions: docs/unicef_paid_run.md
+#
+#   1. Put your keys in .env (see .env.example): ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, DC_API_KEY
+#   2. Quick test (2 prompts, a few cents):  python pipeline/run_all.py config/runs/unicef_paid.yaml --limit 2
+#   3. Full run:                             python pipeline/run_all.py config/runs/unicef_paid.yaml
+#
+# Budget: about $100 per API. Each model stops once it has spent its budget_usd; the run stops at the
+# overall budget_usd at the bottom. Anthropic's two Haiku models share that API's $100.
+# Prices come from litellm's price table (checked Dec 2026). To override, add price_input_per_m and
+# price_output_per_m (USD per million tokens) to a model.
+# To add a model: copy an entry and change litellm_model (format: provider/model-name).
+run_name: unicef_paid
+
+models:
+  haiku-4.5:
+    provider: anthropic
+    litellm_model: anthropic/claude-haiku-4-5         # $1 / $5 per million tokens in / out
+    supports_thinking: true
+    supports_web_search: false
+    thinking_params:
+      on: {thinking: {type: enabled, budget_tokens: 1024}}
+      off: {}
+    price_per_web_search: 0.01
+    budget_usd: 50
+  haiku-5.5:
+    provider: anthropic
+    litellm_model: anthropic/claude-haiku-5-5         # $0.10 / $0.50 per million tokens (prompts up to 100K)
+    supports_thinking: true
+    supports_web_search: true
+    thinking_params:                                   # Haiku 5.5 thinks by default; "off" turns it off
+      on: {thinking: {type: adaptive}}
+      off: {thinking: {type: disabled}}
+    price_per_web_search: 0.01
+    budget_usd: 50
+  gpt-5-mini:
+    provider: openai
+    litellm_model: openai/gpt-5-mini                  # $0.25 / $2 per million tokens
+    supports_thinking: true
+    supports_web_search: true
+    thinking_params:
+      on: {reasoning_effort: low}
+      off: {reasoning_effort: minimal}
+    price_per_web_search: 0.01
+    budget_usd: 100
+  gemini-flash:
+    provider: gemini
+    litellm_model: gemini/gemini-3.5-flash            # $1.50 / $9 per million tokens (paid key)
+    supports_thinking: true
+    supports_web_search: true
+    price_per_web_search: 0.014
+    budget_usd: 100
+
+prompts: [prompts/new_prompts.csv]
+modes: [cold, skill]
+mcp: [false, true]
+skill_file: skills/unicef_skill.md
+thinking: [false]          # add true to compare thinking on/off (roughly doubles the calls)
+web_search: [false]        # add true to compare web search (runs without MCP only)
+repeats: 1
+budget_usd: 300            # overall cap across all models

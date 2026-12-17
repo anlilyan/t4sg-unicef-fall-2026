@@ -1,0 +1,32 @@
+# Every prompt, every model, cold and skill, each WITHOUT and WITH the Data Commons MCP tools.
+# One command:  python pipeline/run_all.py config/runs/side_by_side.yaml
+# Quick test:   python pipeline/run_all.py config/runs/side_by_side.yaml --limit 2
+# Side-by-side file: results/side_by_side/paired.csv
+run_name: side_by_side
+
+models:
+  qwen:
+    provider: groq
+    litellm_model: groq/qwen/qwen3.8-27b
+    price_input_per_m: 0
+    price_output_per_m: 0
+    supports_thinking: true
+    supports_web_search: false
+    mcp_result_chars: 3000   # free Groq key allows 7,000 input tokens a minute
+    params: {max_tokens: 1000}   # free Groq key allows 1,000 output tokens a minute
+  gemini-flash-lite:
+    provider: gemini
+    litellm_model: gemini/gemini-3.5-flash-lite
+    price_input_per_m: 0
+    price_output_per_m: 0
+    supports_thinking: true
+    supports_web_search: true
+
+prompts: [prompts/new_prompts.csv]
+modes: [cold, skill]
+mcp: [false, true]
+skill_file: skills/unicef_skill.md
+thinking: [false]
+web_search: [false]
+repeats: 1
+budget_usd: 1.00

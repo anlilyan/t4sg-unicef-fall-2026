@@ -51,7 +51,15 @@ DEFAULT_IDS = ["N1", "R1", "P1", "T1-5", "P2", "N5", "T2-1", "T2-3", "T3-1", "T3
 NUDGE = ("You can call Data Commons tools to look up official statistics. Use them when the question asks "
          "for a statistic, and say which source and year your figure comes from.")
 MAX_TOOL_TURNS = 8
+FINAL_ANSWER_NUDGE = ("You have used all your tool calls. Answer the question now using the data above, "
+                      "without calling any more tools.")
 TOOL_RESULT_CHARS = 8000
+
+
+def daily_quota_hit(message: str) -> bool:
+    """The key's daily allowance is used up: retrying today can't help."""
+    m = message.lower()
+    return any(k in m for k in ("per day", "perday", "(tpd)", "(rpd)", "daily quota"))
 
 
 # ------------------------------------------------------------------ MCP server --
@@ -139,25 +147,52 @@ def matches(value: float, candidates: list[float]) -> bool:
 
 
 # -------------------------------------------------------------------- one run --
-async def ask(model: str, prompt: str, session=None, tools=None, nudge=False) -> dict:
+async def ask(model: str, prompt: str, session=None, tools=None, nudge=False, system: str | None = None,
+              extra: dict | None = None, result_chars: int = TOOL_RESULT_CHARS,
+              force_final_answer: bool = False) -> dict:
+    """One question, looping through tool calls. `system` is put before the nudge (e.g. the skill guide);
+    `extra` is passed to every litellm call (e.g. thinking settings). `result_chars` caps how much of each
+    tool result is sent back to the model (lower it for models with small per-minute token limits).
+    Each entry of `calls` keeps the full tool result in `result`, plus a short `result_preview`.
+    With `force_final_answer`, the last allowed turn is sent with tool_choice="none", so a model that keeps
+    calling tools must answer from what it has; the result then has forced_final_answer=True."""
     import litellm
     litellm.suppress_debug_info = True
     litellm.drop_params = True  # some models (e.g. Gemini 3.x) reject settings like temperature
-    msgs =([{"role": "system", "content": NUDGE}] if (tools and nudge) else []) + [{"role": "user", "content": prompt}]
+    system_text = "\n\n".join(t for t in [system, NUDGE if (tools and nudge) else None] if t)
+    msgs = ([{"role": "system", "content": system_text}] if system_text else []) + [{"role": "user", "content": prompt}]
     calls, tool_nums, in_tok, out_tok, cost, err = [], [], 0, 0, 0.0, ""
     t0 = time.time()
     for _turn in range(MAX_TOOL_TURNS + 1):
-        kwargs = dict(model=model, messages=msgs, temperature=0)
+        kwargs = dict(model=model, messages=msgs, temperature=0, **(extra or {}))
+        last_turn = _turn == MAX_TOOL_TURNS
         if tools:
             kwargs["tools"] = tools
+            if force_final_answer and last_turn:
+                kwargs["tool_choice"] = "none"
+                kwargs["messages"] = msgs + [{"role": "user", "content": FINAL_ANSWER_NUDGE}]
+        resp = None
         for attempt in range(4):  # free tiers allow only a few requests per minute: wait and retry
             try:
                 resp = await litellm.acompletion(**kwargs)
                 break
-            except litellm.RateLimitError:
-                if attempt == 3:
-                    raise
+            except (litellm.RateLimitError, litellm.ServiceUnavailableError, litellm.InternalServerError,
+                    litellm.Timeout) as e:
+                # "Request too large" means one request exceeds the per-minute quota: waiting can't help.
+                if attempt == 3 or "too large" in str(e).lower() or daily_quota_hit(str(e)):
+                    err = f"{type(e).__name__}: {str(e).splitlines()[0][:300]}"
+                    break
                 await asyncio.sleep(20 * (attempt + 1))
+            except Exception as e:  # e.g. the provider rejected the model's tool call
+                err = f"{type(e).__name__}: {str(e).splitlines()[0][:300]}"
+                # Groq checks tool calls server-side; a malformed one is worth asking again.
+                if "tool call validation failed" in str(e) and attempt < 3:
+                    continue
+                break
+        if resp is None:  # give back what happened so far, so the MCP log shows where it failed
+            return {"answer": "", "calls": calls, "tool_numbers": tool_nums, "input_tokens": in_tok,
+                    "output_tokens": out_tok, "cost": cost, "seconds": time.time() - t0, "error": err,
+                    "failed_turn": _turn + 1, "messages": msgs}
         u = getattr(resp, "usage", None)
         in_tok += getattr(u, "prompt_tokens", 0) or 0
         out_tok += getattr(u, "completion_tokens", 0) or 0
@@ -167,9 +202,12 @@ async def ask(model: str, prompt: str, session=None, tools=None, nudge=False) ->
             pass
         msg = resp.choices[0].message
         tcs = getattr(msg, "tool_calls", None) or []
-        if not tcs or session is None:
+        forced = bool(force_final_answer and last_turn and tools)
+        if not tcs or session is None or forced:
             return {"answer": msg.content or "", "calls": calls, "tool_numbers": tool_nums, "input_tokens": in_tok,
-                    "output_tokens": out_tok, "cost": cost, "seconds": time.time() - t0, "error": err,
+                    "output_tokens": out_tok, "cost": cost, "seconds": time.time() - t0,
+                    "error": err or ("" if (msg.content or "").strip() else "no answer after max tool turns"),
+                    "forced_final_answer": forced,
                     "messages": msgs + [{"role": "assistant", "content": msg.content}]}
         msgs.append(msg.model_dump() if hasattr(msg, "model_dump") else dict(msg))
         for tc in tcs:
@@ -178,15 +216,17 @@ async def ask(model: str, prompt: str, session=None, tools=None, nudge=False) ->
                 args = json.loads(tc.function.arguments or "{}")
             except ValueError:
                 args = {}
+            t_call, is_err = time.time(), False
             try:
                 text, nums, is_err = await call_mcp(session, name, args)
                 tool_nums += nums
                 if is_err:
                     err = f"{name}: {text[:200]}"
             except Exception as e:  # keep going so one bad call doesn't sink the run
-                text, err = f"Tool error: {e}", f"{name}: {e}"
-            calls.append({"tool": name, "args": args, "result_preview": text[:500]})
-            msgs.append({"role": "tool", "tool_call_id": tc.id, "name": name, "content": text[:TOOL_RESULT_CHARS]})
+                text, err, is_err = f"Tool error: {e}", f"{name}: {e}", True
+            calls.append({"tool": name, "args": args, "result_preview": text[:500], "result": text,
+                          "is_error": bool(is_err), "seconds": round(time.time() - t_call, 2)})
+            msgs.append({"role": "tool", "tool_call_id": tc.id, "name": name, "content": text[:result_chars]})
     return {"answer": "", "calls": calls, "tool_numbers": tool_nums, "input_tokens": in_tok, "output_tokens": out_tok,
             "cost": cost, "seconds": time.time() - t0, "error": "hit max tool turns", "messages": msgs}
 
