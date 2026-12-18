@@ -1,0 +1,22 @@
+# Live demo: one free model, cold and skill, each WITHOUT and WITH the Data Commons MCP tools.
+#   python pipeline/run_all.py config/runs/demo_side_by_side.yaml --limit 1
+# Side-by-side file: results/demo_side_by_side/paired.csv
+run_name: demo_side_by_side
+
+models:
+  gemini-flash-lite:
+    provider: gemini
+    litellm_model: gemini/gemini-3.5-flash-lite
+    price_input_per_m: 0
+    price_output_per_m: 0
+    supports_thinking: true
+    supports_web_search: true
+
+prompts: [config/runs/demo_prompts.csv]
+modes: [cold, skill]
+mcp: [false, true]
+skill_file: skills/unicef_skill.md
+thinking: [false]
+web_search: [false]
+repeats: 1
+budget_usd: 0.10
