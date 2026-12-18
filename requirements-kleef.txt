@@ -4,7 +4,10 @@ pandas
 pyyaml
 requests
 # Extra for the evaluation scripts
+matplotlib        # pipeline/report.py draws the charts
 openpyxl          # export_week2.py reads the .xlsx exports
 python-dotenv     # loads .env
-mcp               # MCP client for mcp_test.py
+mcp==1.16.0       # MCP client for mcp_test.py. Pinned with fastmcp: newer versions fail with datacommons-mcp 1.2.1
+fastmcp==2.12.5   # used by datacommons-mcp 1.2.1. 4.x has no fastmcp.tools.tool, so the server fails to start
+pydantic==2.11.9  # fastmcp 2.12.5 fails to import with newer pydantic
 datacommons-mcp==1.2.1   # MCP server from Week 1 research. 1.3+ calls an "agent" API that returns 404
