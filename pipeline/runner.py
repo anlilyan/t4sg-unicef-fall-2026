@@ -46,12 +46,11 @@ RESULT_COLUMNS = [
     "mcp", "config", "n_tool_calls", "search_cost",
 ]
 
-# Data Commons answers this cheap request when it is up; the MCP server calls the same API.
 DEFAULT_MCP_HEALTH_URL = "https://api.datacommons.org/v2/node?nodes=geoId/06"
-HEALTH_WAITS = [0, 10, 30]  # seconds before each try: the server is sometimes slow to warm up
+HEALTH_WAITS = [0, 10, 30]  # seconds before each try
 
 
-# ------------------------------------------------------------------ prompts and modes
+# prompts and modes
 
 def mode_cold(prompt, run):
     return [{"role": "user", "content": prompt}]
@@ -65,7 +64,7 @@ def mode_skill(prompt, run):
 MODES = {"cold": mode_cold, "skill": mode_skill}
 
 
-# ------------------------------------------------------------------ settings per model
+# settings per model
 
 def thinking_params(model, thinking):
     """litellm settings that turn thinking on or off for this model.
@@ -111,7 +110,7 @@ def has_price(model):
     return any(k in litellm.model_cost for k in (name, name.split("/", 1)[-1]))
 
 
-# ------------------------------------------------------------------ one call without MCP
+# one call without MCP
 
 def build_search_log(response, grounding):
     queries, sources = [], []
@@ -191,7 +190,7 @@ def ask(model, messages, thinking, web_search, log):
     }
 
 
-# ------------------------------------------------------------------ MCP
+# MCP
 
 def check_mcp_health(url):
     """Stop the run with a clear message unless the data server answers 200."""
@@ -271,7 +270,7 @@ async def ask_mcp(model, messages, thinking, session, tools):
     }
 
 
-# ------------------------------------------------------------------ the run
+# run
 
 def load_env():
     env = REPO_ROOT / ".env"

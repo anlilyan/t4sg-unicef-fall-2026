@@ -1,7 +1,3 @@
-# Every prompt, every model, cold and skill, each WITHOUT and WITH the Data Commons MCP tools.
-# One command:  python pipeline/run_all.py config/runs/side_by_side.yaml
-# Quick test:   python pipeline/run_all.py config/runs/side_by_side.yaml --limit 2
-# Side-by-side file: results/side_by_side/paired.csv
 run_name: side_by_side
 
 models:

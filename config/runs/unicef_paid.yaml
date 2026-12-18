@@ -1,15 +1,3 @@
-# UNICEF paid-model run: every prompt, cold and skill, each WITHOUT and WITH the Data Commons MCP tools.
-# Instructions: docs/unicef_paid_run.md
-#
-#   1. Put your keys in .env (see .env.example): ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY, DC_API_KEY
-#   2. Quick test (2 prompts, a few cents):  python pipeline/run_all.py config/runs/unicef_paid.yaml --limit 2
-#   3. Full run:                             python pipeline/run_all.py config/runs/unicef_paid.yaml
-#
-# Budget: about $100 per API. Each model stops once it has spent its budget_usd; the run stops at the
-# overall budget_usd at the bottom. Anthropic's two Haiku models share that API's $100.
-# Prices come from litellm's price table (checked Dec 2026). To override, add price_input_per_m and
-# price_output_per_m (USD per million tokens) to a model.
-# To add a model: copy an entry and change litellm_model (format: provider/model-name).
 run_name: unicef_paid
 
 models:
